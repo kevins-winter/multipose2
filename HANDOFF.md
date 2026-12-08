@@ -1,7 +1,7 @@
 # Multipose2 multimodal segmentation — session handoff
 
 Written for a fresh Claude session picking this work up. Branch `multimodal-adapters`,
-HEAD after `5dcc4ac` (updated 2026-10-30; §18 lists what changed since `9abd2f7`). Everything below is either labelled **measured**, **estimated**, or
+HEAD after `5dcc4ac` (updated 2026-12-08; §18 lists what changed since `9abd2f7`, ending with the cheap fusion ladder). Everything below is either labelled **measured**, **estimated**, or
 **unknown**. Do not promote an estimate to a measurement, and do not treat the
 unknowns as settled — two of them determine what the project can claim.
 
@@ -39,8 +39,8 @@ Aim 1 build the pipeline · Aim 2 compare fusion strategies · Aim 3 apply to TG
 # numpy/cv2 are ABI-mismatched
 conda create -n multipose2 python=3.10 && conda run -n multipose2 pip install -e . pytest
 
-# the CHEAP suite: 141 tests, ~60 s on CPU. Use this one.
-conda run -n multipose2 python -m pytest \
+# the CHEAP suite: 171 tests, ~90 s on CPU. Use this one.
+conda run -n multipose2 python -m pytest tests/test_fusion.py \
   tests/test_roles.py tests/test_modality_norm.py tests/test_metrics.py \
   tests/test_train.py tests/test_adapters.py tests/test_transforms.py \
   tests/test_utils.py -q -k "not cli and not class_train"
@@ -53,7 +53,7 @@ bare `pytest tests/` — `test_output.py` and `test_shape.py` run model eval, an
 Notebook: `notebooks/train_multipose2_multimodal_adapters.ipynb`, 36 cells.
 Sections: 0 preflight · 1 config · 2 synthesis · **2b per-modality normalization** ·
 3 visualize · 4 train · 4b run manifest · 5 curves · 6 eval · **6b baselines** ·
-channel diagnostics · single-modality baselines · **6c modality trial** · 7 inspect ·
+channel diagnostics · **6c modality trial** · **6d cheap fusion ladder** · 7 inspect ·
 8 W2 audit.
 
 ---
@@ -606,3 +606,38 @@ reach the same boundary quality, so H&E is used, not shown necessary. The
 zero-transcripts collapse is partly out-of-distribution (never trained without
 them), so it shows dependence, not that H&E holds no information (H&E alone
 scores 0.653).
+
+### Cheap fusion ladder (2026-12-08, built, not yet run on GPU)
+
+Asked for by the user: a training-free way to combine modalities that can then
+be improved by cheap training, without optimizing the 304M-parameter trunk.
+`multipose2/fusion.py`, notebook section 6d, `tests/test_fusion.py`.
+
+- `FusionNet(base, modalities, fuse)` runs a **frozen** stock Cellpose-SAM once
+  per modality (each zero-padded to 3 channels, exactly what stock sees) and
+  combines after the trunk: `fuse="output"` weights the per-modality flows and
+  cell probability (3 weights per modality); `fuse="feature"` weights the 256
+  trunk feature channels per modality and reads out with a trainable copy of the
+  1x1 head. Drop-in for `CellposeModel.net`, so Cellpose's tiling and mask step
+  are unchanged.
+- Equal starting weights, so untrained = average of modalities (tier 0), and
+  order-independent; one modality = exactly stock Cellpose-SAM in both modes
+  (tested against the real ViT-L forward).
+- Tier 1: the frozen trunk is deterministic, so `cache_training_views` computes
+  features once for N augmented views per crop (Cellpose's own
+  `random_rotate_and_resize`); `train_fusion` trains only gate (+ head) on the
+  cache. Fixed views = less augmentation than 6c: a confound to state.
+- The input adapter of 6c sits *before* the trunk, so it can never use cached
+  features: that is why fusion here happens after it.
+- 6d rows: t0_stock (single modality), t0_output, t0_feature, t0_roles
+  (cell probability from the declared `existence` modality, flows from the
+  declared `boundary` one, `FUSION_ROLES`), t1a_output, t1b_feature, and
+  t2_finetune (6c models re-scored from `trial_<tag>.json`). Paired bootstrap
+  per crop with counts summed over seeds. Writes `fusion_ladder.json` with
+  per-crop counts. 6c's JSON now also stores per-crop counts.
+- Smoke-run end to end on CPU with a tiny trunk and fake crops (wiring only,
+  scores meaningless). **No real numbers yet.** Expected, not measured: tier 0
+  on H&E stays near 0 (frozen trunk sees nuclei); tier 1b is the open question.
+- Cost estimates (not measured): caching ~65 crops x 8 views x 2 modalities of
+  trunk passes, a few minutes on a T4; training 100 epochs of ~50k parameters on
+  the cache, about a minute per arm per seed.
