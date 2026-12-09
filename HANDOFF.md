@@ -1,7 +1,7 @@
 # Multipose2 multimodal segmentation — session handoff
 
 Written for a fresh Claude session picking this work up. Branch `multimodal-adapters`,
-HEAD after `5dcc4ac` (updated 2026-12-08; §18 lists what changed since `9abd2f7`, ending with the cheap fusion ladder). Everything below is either labelled **measured**, **estimated**, or
+HEAD after `5dcc4ac` (updated 2026-12-09; §18 lists what changed since `9abd2f7`, ending with the signal-reduction notebook). Everything below is either labelled **measured**, **estimated**, or
 **unknown**. Do not promote an estimate to a measurement, and do not treat the
 unknowns as settled — two of them determine what the project can claim.
 
@@ -39,8 +39,8 @@ Aim 1 build the pipeline · Aim 2 compare fusion strategies · Aim 3 apply to TG
 # numpy/cv2 are ABI-mismatched
 conda create -n multipose2 python=3.10 && conda run -n multipose2 pip install -e . pytest
 
-# the CHEAP suite: 171 tests, ~90 s on CPU. Use this one.
-conda run -n multipose2 python -m pytest tests/test_fusion.py \
+# the CHEAP suite: 178 tests, ~90 s on CPU. Use this one.
+conda run -n multipose2 python -m pytest tests/test_fusion.py tests/test_signal_levels.py \
   tests/test_roles.py tests/test_modality_norm.py tests/test_metrics.py \
   tests/test_train.py tests/test_adapters.py tests/test_transforms.py \
   tests/test_utils.py -q -k "not cli and not class_train"
@@ -641,3 +641,39 @@ be improved by cheap training, without optimizing the 304M-parameter trunk.
 - Cost estimates (not measured): caching ~65 crops x 8 views x 2 modalities of
   trunk passes, a few minutes on a T4; training 100 epochs of ~50k parameters on
   the cache, about a minute per arm per seed.
+
+### Signal-reduction notebook (2026-12-09, built, not yet run on real data)
+
+The user's figure: a model's score relative to full signal stays at ~0.95-1.0
+from 100% down to 40% of the transcript signal, then is exactly 0 from 35% down.
+Their reading, consistent with §6 Normalization: per-crop percentile
+normalization erases a sparse transcript channel. The user chose **train once,
+test all**: models trained at 100% signal, scored at every level. Retraining at
+every level was set aside as too slow before Dec 17.
+
+- `notebooks/signal_reduction_comparison.ipynb`: evaluation only. It reads
+  `trial_<tag>.json` from 6c (model paths and the fitted normalizer), the H&E
+  test tiles and masks, and one folder per signal level under `SIGNAL_ROOT`.
+  Its rows: stock Cellpose-SAM (per-crop normalization); the trained
+  transcripts, combo and H&E arms under fitted normalization; the transcripts
+  and combo arms under per-crop normalization as a test-time ablation; and any
+  checkpoint path the user adds (`adapter_type` declared).
+- `multipose2/signal_levels.py` (`discover_levels`, `index_images`,
+  `align_levels`) plus 7 tests. Matching is strict: every reference tile at
+  every level, exactly once, or the run fails naming the tiles that are missing.
+  It catches the greedy-regex trap: a level suffix after the coordinates gets
+  read as a coordinate.
+- Section 4 of the notebook measures the mechanism directly: the fraction of
+  test crops whose reduced channel has zero variance after normalization,
+  per-crop vs. fitted, at each level.
+- Figure: A absolute, B relative to full signal, C erased-channel fraction, with
+  95% bootstrap CIs over crops (seeds pooled, same resample at every level).
+  Writes PNG, PDF and JSON with per-crop counts.
+- Smoke-run on CPU with fake tiles and a fake thresholding model (wiring only).
+  **Unknown:** where the user's signal-level folders are, their filenames, and
+  whether the reduction dimmed images or removed transcripts. None were on
+  Drive (`Multipose_Data`) or this Mac. `UnremovedTranscripts` holds per-tile
+  CSVs that may allow true transcript thinning instead.
+- Predicted, not measured: the combo arm may share the cliff, since pilot 2's
+  `combo_without_transcripts` gave 0 detections. The fix would be modality
+  dropout during training.
