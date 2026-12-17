@@ -211,23 +211,29 @@ def main(argv=None):
         ax.tick_params(colors=MUTED)
 
     handles = []
-    ax = axes[0]
+    # with transfer data the panels run from no retraining to retraining:
+    # A trained at 100% only, B retrained at each level, C dual minus single
+    # (retrained), D gain from retraining
+    slot = ({"transfer": 0, "matched": 1, "diff": 2, "gain": 3} if four
+            else {"matched": 0, "diff": 1})
+    tag = {k: "ABCD"[v] for k, v in slot.items()}
+    ax = axes[slot["matched"]]
     for a in arms:
         y = np.array([score[a][lv] for lv in levels])
         lo, hi = np.array([ci[a][lv] for lv in levels]).T
         handles.append(ax.errorbar(
             x, y, yerr=[np.clip(y - lo, 0, None), np.clip(hi - y, 0, None)],
             color=COLOR[a], marker=MARKER[a], linestyle="-", linewidth=2,
-            markersize=6, capsize=3, label=f"{ARMS[a]}, trained at each level"))
+            markersize=6, capsize=3, label=f"{tag['matched']}: {ARMS[a]}, retrained at each level"))
     for a, by in ({} if four else mis).items():
         lv_ok = [i for i, lv in enumerate(levels) if lv in by]
         handles += ax.plot(x[lv_ok], [by[levels[i]] for i in lv_ok], color=COLOR[a],
                            marker=MARKER[a], markerfacecolor="white", linestyle=":",
                            linewidth=1.5, markersize=6, label=f"{ARMS[a]}, trained at 100% only")
-    style(ax, "A. Score at each transcript level", lab)
+    style(ax, f"{tag['matched']}. Retrained at each level", lab)
     ax.set_ylim(0, 1)
 
-    ax = axes[1]
+    ax = axes[slot["diff"]]
     for other, by in diff.items():
         y = np.array([by[lv][0] for lv in levels])
         lo = np.array([by[lv][1] for lv in levels])
@@ -235,27 +241,27 @@ def main(argv=None):
         handles.append(ax.errorbar(
             x, y, yerr=[y - lo, hi - y], color=COLOR[other], marker=MARKER[other],
             linestyle="-", linewidth=2, markersize=6, capsize=3,
-            label=f"B: H&E + transcripts minus {ARMS[other]}"))
+            label=f"{tag['diff']}: H&E + transcripts minus {ARMS[other]}"))
     ax.axhline(0, color="#9c9c9c", linewidth=1)
-    style(ax, "B. Dual minus single modality, trained at each level", f"difference in {lab}")
+    style(ax, f"{tag['diff']}. Dual minus single modality, retrained at each level", f"difference in {lab}")
 
     if four:
-        ax = axes[2]
+        ax = axes[slot["transfer"]]
         for (a, norm), by in tr.items():
             lv_ok = [i for i, lv in enumerate(levels) if lv in by]
             y = np.array([by[levels[i]] for i in lv_ok])
             lo, hi = np.array([tr_ci[(a, norm)][levels[i]] for i in lv_ok]).T
             fitted = norm == "fitted"
-            label = (f"C: {ARMS[a]}, trained at 100%" + ("" if a == "he" else f", {norm} normalization"))
+            label = (f"{tag['transfer']}: {ARMS[a]}, trained at 100% only" + ("" if a == "he" else f", {norm} normalization"))
             handles.append(ax.errorbar(
                 x[lv_ok], y, yerr=[np.clip(y - lo, 0, None), np.clip(hi - y, 0, None)],
                 color=COLOR[a], marker=MARKER[a], markerfacecolor=COLOR[a] if fitted else "white",
                 linestyle="-" if fitted and a != "he" else "--", linewidth=2 if fitted else 1.5,
                 markersize=6, capsize=3, alpha=1 if fitted else 0.8, label=label))
-        style(ax, "C. Trained once at 100%, tested at each level", lab)
+        style(ax, f"{tag['transfer']}. Trained once at 100%, tested at each level (no retraining)", lab)
         ax.set_ylim(0, 1)
 
-        ax = axes[3]
+        ax = axes[slot["gain"]]
         for a, by in gain.items():
             y = np.array([by[lv][0] for lv in levels if lv in by])
             lo = np.array([by[lv][1] for lv in levels if lv in by])
@@ -264,15 +270,18 @@ def main(argv=None):
             handles.append(ax.errorbar(
                 xs, y, yerr=[y - lo, hi - y], color=COLOR[a], marker=MARKER[a],
                 linestyle="-", linewidth=2, markersize=6, capsize=3,
-                label=f"D: {ARMS[a]}, retrained minus trained at 100%"))
+                label=f"{tag['gain']}: {ARMS[a]}, retrained minus trained at 100%"))
         ax.axhline(0, color="#9c9c9c", linewidth=1)
-        style(ax, "D. Gain from retraining at each level", f"difference in {lab}")
+        style(ax, f"{tag['gain']}. Gain from retraining at each level", f"difference in {lab}")
 
+    handles.sort(key=lambda h: h.get_label()[:2])   # legend in panel order
     fig.legend(handles, [h.get_label() for h in handles], frameon=False, fontsize=8,
                ncol=3, loc="upper left", bbox_to_anchor=(0.01, 0.0))
-    note = (f"Error bars: 95% bootstrap over {n_img} test crops, seeds {seeds} pooled; B and D are paired. "
-            + ("A, B: trained and tested at the same level. C: trained at full signal, tested on thinned "
-               "transcripts." if four else "Test transcripts thinned to the same level as training."))
+    paired = f"{tag['diff']} and {tag['gain']}" if four else tag["diff"]
+    note = (f"Error bars: 95% bootstrap over {n_img} test crops, seeds {seeds} pooled; {paired} paired by crop. "
+            + (f"{tag['transfer']}: trained at full signal, tested on thinned transcripts. "
+               f"{tag['matched']}, {tag['diff']}: trained and tested at the same level."
+               if four else "Test transcripts thinned to the same level as training."))
     fig.text(0.01, -0.12 if four else -0.2, note, fontsize=8, color=MUTED)
     fig.tight_layout()
     out_dir.mkdir(parents=True, exist_ok=True)
