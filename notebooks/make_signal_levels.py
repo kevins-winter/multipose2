@@ -73,7 +73,6 @@ def main(argv=None):
 
     rng = np.random.default_rng(args.seed)
     n_spots, big, kept_px = [], [], {lv: [] for lv in levels}
-    example = {}
     for f in files:
         img = np.asarray(io.imread(str(f)))
         labels, n = spots(img)
@@ -86,11 +85,12 @@ def main(argv=None):
             out = thin(img, labels, draws, lv)
             tifffile.imwrite(args.out / f"{lv:g}" / f"{f.stem}.tif", out, compression="zlib")
             kept_px[lv].append(np.count_nonzero(np.any(out != 0, axis=-1) if out.ndim == 3 else out) / on_px)
-            if f == files[0]:
-                example[lv] = out
 
     print(f"{len(files)} tiles from {args.source}")
     print(f"spots per tile: median {np.median(n_spots):.0f}, min {min(n_spots)}, max {max(n_spots)}")
+    empty = [f.name for f, n in zip(files, n_spots) if n == 0]
+    if empty:
+        print(f"  no transcript signal at all (same at every level): {empty}")
     print(f"largest spot, share of a tile's signal pixels: median {np.median(big):.1%}, max {max(big):.1%}")
     if max(big) > 0.2:
         print("  WARNING: some tiles have one spot holding >20% of the signal (spots merge);"
@@ -104,7 +104,11 @@ def main(argv=None):
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        f, ims = files[0], example
+        # a typical tile: spot count closest to the median of tiles with signal
+        has = [i for i, n in enumerate(n_spots) if n > 0] or [0]
+        med = np.median([n_spots[i] for i in has])
+        f = files[min(has, key=lambda i: abs(n_spots[i] - med))]
+        ims = {lv: tifffile.imread(args.out / f"{lv:g}" / f"{f.stem}.tif") for lv in levels}
         fig, axes = plt.subplots(1, len(levels), figsize=(2.6 * len(levels), 2.9))
         for ax, lv in zip(np.atleast_1d(axes), levels):
             im = ims[lv].astype(np.float32)
@@ -112,7 +116,7 @@ def main(argv=None):
             ax.imshow(np.clip(im / max(hi, 1e-6), 0, 1).squeeze())
             ax.set_title(f"{lv:g}% of spots", fontsize=10)
             ax.axis("off")
-        fig.suptitle(f.name, fontsize=9)
+        fig.suptitle(f"{f.name} (typical tile, {n_spots[files.index(f)]} spots)", fontsize=9)
         fig.tight_layout()
         fig.savefig(args.out / "signal_levels_check.png", dpi=150)
         print(f"wrote {args.out / 'signal_levels_check.png'}")
