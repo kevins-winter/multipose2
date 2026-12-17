@@ -6,6 +6,14 @@ Reads the section 6c trial JSON of every per-level run
 SignalReduction_results/signal_reduction.json for the models trained once at
 full signal and tested at every level.
 
+With signal_reduction.json the figure has four panels:
+    A. each arm trained and tested at each level
+    B. dual minus each single modality, trained at each level
+    C. models trained once at 100%, tested at each level, with fitted and
+       per-crop normalization (the H&E-only model as reference)
+    D. gain from retraining: trained at the level minus trained at 100%
+Without it, only A and B.
+
 Usage:
     python notebooks/plot_matched_levels.py --data-root /path/Multipose_Data
     python notebooks/plot_matched_levels.py --data-root ... --metric f1_strict
@@ -25,6 +33,12 @@ STRICT_FROM = 0.75   # strict F1 averages IoU thresholds >= this
 ARMS = {"he": "H&E only", "transcripts": "transcripts only", "combo": "H&E + transcripts"}
 MISMATCHED = {"transcripts": "Trained transcripts, fitted norm",
               "combo": "Multipose H&E+transcripts, fitted norm"}
+# rows of signal_reduction.json: (arm, normalization) -> row name
+TRANSFER = {("transcripts", "fitted"): "Trained transcripts, fitted norm",
+            ("transcripts", "per-crop"): "Trained transcripts, per-crop norm",
+            ("combo", "fitted"): "Multipose H&E+transcripts, fitted norm",
+            ("combo", "per-crop"): "Multipose H&E+transcripts, per-crop norm",
+            ("he", "fitted"): "Trained H&E only"}
 # default categorical palette, the same slots as the signal-reduction figure
 COLOR = {"he": "#008a17", "transcripts": "#00b894", "combo": "#ee7fac"}
 MARKER = {"he": "s", "transcripts": "^", "combo": "o"}
@@ -122,10 +136,37 @@ def main(argv=None):
                                                   *np.percentile(d, [2.5, 97.5]))
 
     # trained once at full signal, tested at every level (signal-reduction notebook)
-    mis = {}
+    mis, tr, tr_ci, gain = {}, {}, {}, {}
     sr = root / "SignalReduction_results" / "signal_reduction.json"
     if sr.exists():
         srj = json.loads(sr.read_text())
+        # its counts are per crop, summed over seeds; sum the matched runs the
+        # same way so the two can be paired crop by crop
+        rng_t = np.random.default_rng(1)
+        picks = [rng_t.choice(n_img, n_img) for _ in range(args.bootstrap)]
+        for key, name in TRANSFER.items():
+            if name not in srj["counts"]:
+                continue
+            by = {float(k): [np.asarray(x, float) for x in v] for k, v in srj["counts"][name].items()}
+            if any(by[lv][0].shape[0] % n_img for lv in by):
+                raise SystemExit(f"{sr}: {name} rows are not a multiple of {n_img} crops")
+            # seeds are stacked along the crop axis (all crops of one seed,
+            # then the next); sum them so row i is crop i
+            by = {lv: [x.reshape(-1, n_img, x.shape[1]).sum(0) for x in v] for lv, v in by.items()}
+            tr[key] = {lv: summarize(*by[lv], metric) for lv in levels if lv in by}
+            tr_ci[key] = {lv: np.percentile([summarize(*(x[p] for x in by[lv]), metric) for p in picks],
+                                            [2.5, 97.5]) for lv in levels if lv in by}
+            arm, norm = key
+            if norm == "fitted" and arm in arms and arm != "he":
+                gain[arm] = {}
+                for lv in levels:
+                    if lv not in by:
+                        continue
+                    m = [sum(trials[lv][arm][s][k] for s in seeds) for k in range(3)]
+                    d = [summarize(*(x[p] for x in m), metric) - summarize(*(x[p] for x in by[lv]), metric)
+                         for p in picks]
+                    gain[arm][lv] = (summarize(*m, metric) - summarize(*by[lv], metric),
+                                     *np.percentile(d, [2.5, 97.5]))
         for a, name in MISMATCHED.items():
             if name in srj["counts"]:
                 by = {float(k): [np.asarray(x, float) for x in v] for k, v in srj["counts"][name].items()}
@@ -154,7 +195,9 @@ def main(argv=None):
     import matplotlib.pyplot as plt
 
     x = np.arange(len(levels))
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.6), dpi=130)
+    four = bool(tr)
+    fig, axes = plt.subplots(2 if four else 1, 2, figsize=(12.5, 9.4 if four else 4.6), dpi=130)
+    axes = axes.ravel()
 
     def style(ax, title, ylabel):
         ax.set_title(title, loc="left", color=TEXT, fontsize=11)
@@ -176,7 +219,7 @@ def main(argv=None):
             x, y, yerr=[np.clip(y - lo, 0, None), np.clip(hi - y, 0, None)],
             color=COLOR[a], marker=MARKER[a], linestyle="-", linewidth=2,
             markersize=6, capsize=3, label=f"{ARMS[a]}, trained at each level"))
-    for a, by in mis.items():
+    for a, by in ({} if four else mis).items():
         lv_ok = [i for i, lv in enumerate(levels) if lv in by]
         handles += ax.plot(x[lv_ok], [by[levels[i]] for i in lv_ok], color=COLOR[a],
                            marker=MARKER[a], markerfacecolor="white", linestyle=":",
@@ -196,11 +239,41 @@ def main(argv=None):
     ax.axhline(0, color="#9c9c9c", linewidth=1)
     style(ax, "B. Dual minus single modality, trained at each level", f"difference in {lab}")
 
+    if four:
+        ax = axes[2]
+        for (a, norm), by in tr.items():
+            lv_ok = [i for i, lv in enumerate(levels) if lv in by]
+            y = np.array([by[levels[i]] for i in lv_ok])
+            lo, hi = np.array([tr_ci[(a, norm)][levels[i]] for i in lv_ok]).T
+            fitted = norm == "fitted"
+            label = (f"C: {ARMS[a]}, trained at 100%" + ("" if a == "he" else f", {norm} normalization"))
+            handles.append(ax.errorbar(
+                x[lv_ok], y, yerr=[np.clip(y - lo, 0, None), np.clip(hi - y, 0, None)],
+                color=COLOR[a], marker=MARKER[a], markerfacecolor=COLOR[a] if fitted else "white",
+                linestyle="-" if fitted and a != "he" else "--", linewidth=2 if fitted else 1.5,
+                markersize=6, capsize=3, alpha=1 if fitted else 0.8, label=label))
+        style(ax, "C. Trained once at 100%, tested at each level", lab)
+        ax.set_ylim(0, 1)
+
+        ax = axes[3]
+        for a, by in gain.items():
+            y = np.array([by[lv][0] for lv in levels if lv in by])
+            lo = np.array([by[lv][1] for lv in levels if lv in by])
+            hi = np.array([by[lv][2] for lv in levels if lv in by])
+            xs = x[[i for i, lv in enumerate(levels) if lv in by]]
+            handles.append(ax.errorbar(
+                xs, y, yerr=[y - lo, hi - y], color=COLOR[a], marker=MARKER[a],
+                linestyle="-", linewidth=2, markersize=6, capsize=3,
+                label=f"D: {ARMS[a]}, retrained minus trained at 100%"))
+        ax.axhline(0, color="#9c9c9c", linewidth=1)
+        style(ax, "D. Gain from retraining at each level", f"difference in {lab}")
+
     fig.legend(handles, [h.get_label() for h in handles], frameon=False, fontsize=8,
                ncol=3, loc="upper left", bbox_to_anchor=(0.01, 0.0))
-    fig.text(0.01, -0.2, f"Error bars: 95% bootstrap over {n_img} test crops; B is paired. "
-             f"Seeds {seeds}. Test transcripts thinned to the same level as training.",
-             fontsize=8, color=MUTED)
+    note = (f"Error bars: 95% bootstrap over {n_img} test crops, seeds {seeds} pooled; B and D are paired. "
+            + ("A, B: trained and tested at the same level. C: trained at full signal, tested on thinned "
+               "transcripts." if four else "Test transcripts thinned to the same level as training."))
+    fig.text(0.01, -0.12 if four else -0.2, note, fontsize=8, color=MUTED)
     fig.tight_layout()
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"matched_levels_{metric}"
@@ -213,6 +286,9 @@ def main(argv=None):
         "ci": {a: {f"{lv:g}": [float(u) for u in v] for lv, v in d.items()} for a, d in ci.items()},
         "combo_minus": {o: {f"{lv:g}": [float(u) for u in v] for lv, v in d.items()} for o, d in diff.items()},
         "trained_at_100": {a: {f"{lv:g}": float(v) for lv, v in d.items()} for a, d in mis.items()},
+        "transfer": {f"{a}/{n}": {f"{lv:g}": [float(v), *map(float, tr_ci[(a, n)][lv])] for lv, v in d.items()}
+                     for (a, n), d in tr.items()},
+        "retraining_gain": {a: {f"{lv:g}": [float(u) for u in v] for lv, v in d.items()} for a, d in gain.items()},
     }, indent=2))
     print(f"\nwrote {out_dir / stem}.png, .pdf and .json")
 
